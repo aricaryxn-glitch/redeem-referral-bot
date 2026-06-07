@@ -14,6 +14,9 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "telegram-webhook").strip("/")
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
 REFERRALS_REQUIRED = int(os.environ.get("REFERRALS_REQUIRED", "10"))
 REWARD_AMOUNT = int(os.environ.get("REWARD_AMOUNT", "100"))
+FORCE_CHANNEL = os.environ.get("FORCE_CHANNEL", "@MorrisXhub").strip()
+FORCE_CHANNEL_URL = os.environ.get("FORCE_CHANNEL_URL", "https://t.me/MorrisXhub").strip()
+JOINED_STATUSES = {"creator", "administrator", "member"}
 
 if not BOT_TOKEN:
     print("BOT_TOKEN is not set. The web app will run, but Telegram messages will fail.")
@@ -61,6 +64,12 @@ def init_db():
             );
             """
         )
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "channel_verified_at" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN channel_verified_at TEXT")
 
 
 def telegram(method, payload):
@@ -86,6 +95,13 @@ def send_message(chat_id, text, reply_markup=None):
     return telegram("sendMessage", payload)
 
 
+def answer_callback(callback_id, text=None, show_alert=False):
+    payload = {"callback_query_id": callback_id, "show_alert": show_alert}
+    if text:
+        payload["text"] = text
+    return telegram("answerCallbackQuery", payload)
+
+
 def make_referral_code(telegram_id):
     return f"r{telegram_id}"
 
@@ -101,6 +117,21 @@ def bot_username():
     if not response or not response.ok:
         return None
     return response.json().get("result", {}).get("username")
+
+
+def is_channel_member(telegram_id):
+    if not FORCE_CHANNEL:
+        return True
+
+    response = telegram(
+        "getChatMember",
+        {"chat_id": FORCE_CHANNEL, "user_id": telegram_id},
+    )
+    if not response or not response.ok:
+        return False
+
+    result = response.json().get("result", {})
+    return result.get("status") in JOINED_STATUSES
 
 
 def referral_count(conn, telegram_id):
@@ -177,6 +208,27 @@ def reward_for_latest_block(conn, telegram_id, count):
     return code
 
 
+def join_keyboard():
+    return {
+        "inline_keyboard": [
+            [{"text": "Join Channel", "url": FORCE_CHANNEL_URL}],
+            [{"text": "Verify Join", "callback_data": "verify_join"}],
+        ]
+    }
+
+
+def send_join_required(chat_id):
+    send_message(
+        chat_id,
+        (
+            "Please join our channel first.\n\n"
+            "Your referral will count only after you join the channel and tap "
+            "<b>Verify Join</b>."
+        ),
+        join_keyboard(),
+    )
+
+
 def menu_keyboard(ref_link):
     return {
         "inline_keyboard": [
@@ -184,6 +236,60 @@ def menu_keyboard(ref_link):
             [{"text": "My Progress", "callback_data": "progress"}],
         ]
     }
+
+
+def credit_referral_if_ready(conn, user):
+    if not user["referred_by"]:
+        return False
+
+    existing = conn.execute(
+        "SELECT id FROM referrals WHERE referred_id = ?",
+        (user["telegram_id"],),
+    ).fetchone()
+    if existing:
+        return False
+
+    if not is_channel_member(user["telegram_id"]):
+        return False
+
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO referrals (referrer_id, referred_id, created_at)
+        VALUES (?, ?, ?)
+        """,
+        (user["referred_by"], user["telegram_id"], utc_now()),
+    )
+    conn.execute(
+        "UPDATE users SET channel_verified_at = ? WHERE telegram_id = ?",
+        (utc_now(), user["telegram_id"]),
+    )
+
+    count = referral_count(conn, user["referred_by"])
+    reward_code = reward_for_latest_block(conn, user["referred_by"], count)
+    referrer = conn.execute(
+        "SELECT * FROM users WHERE telegram_id = ?",
+        (user["referred_by"],),
+    ).fetchone()
+
+    if referrer:
+        send_message(
+            referrer["telegram_id"],
+            (
+                f"<b>{user['first_name']}</b> joined {FORCE_CHANNEL} and verified.\n"
+                f"Referral successful! Progress: <b>{count}/{REFERRALS_REQUIRED}</b>"
+            ),
+        )
+        if reward_code:
+            send_message(
+                referrer["telegram_id"],
+                (
+                    f"Congratulations! You completed {REFERRALS_REQUIRED} successful referrals.\n\n"
+                    f"Your Rs {REWARD_AMOUNT} redeem code is:\n"
+                    f"<code>{reward_code}</code>"
+                ),
+            )
+
+    return True
 
 
 def user_home_text(conn, user, bot_name):
@@ -218,33 +324,20 @@ def handle_start(message):
         user, is_new = ensure_user(conn, tg_user, referred_by)
 
         if is_new and referrer and referrer["telegram_id"] != tg_user["id"]:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO referrals (referrer_id, referred_id, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (referrer["telegram_id"], tg_user["id"], utc_now()),
-            )
-            count = referral_count(conn, referrer["telegram_id"])
-            reward_code = reward_for_latest_block(conn, referrer["telegram_id"], count)
             referred_name = tg_user.get("first_name") or "Someone"
-
             send_message(
                 referrer["telegram_id"],
                 (
                     f"<b>{referred_name}</b> started the bot from your referral link.\n"
-                    f"Referral successful! Progress: <b>{count}/{REFERRALS_REQUIRED}</b>"
+                    f"Waiting for them to join {FORCE_CHANNEL} before the referral is counted."
                 ),
             )
-            if reward_code:
-                send_message(
-                    referrer["telegram_id"],
-                    (
-                        f"Congratulations! You completed {REFERRALS_REQUIRED} successful referrals.\n\n"
-                        f"Your Rs {REWARD_AMOUNT} redeem code is:\n"
-                        f"<code>{reward_code}</code>"
-                    ),
-                )
+
+        if FORCE_CHANNEL and not is_channel_member(tg_user["id"]):
+            send_join_required(chat_id)
+            return
+
+        credit_referral_if_ready(conn, user)
 
         bot_name = bot_username()
         ref_link = f"https://t.me/{bot_name}?start={user['referral_code']}" if bot_name else ""
@@ -259,10 +352,31 @@ def handle_callback(callback):
     with db() as conn:
         user, _ = ensure_user(conn, tg_user)
         if data == "progress":
+            if FORCE_CHANNEL and not is_channel_member(tg_user["id"]):
+                send_join_required(chat_id)
+                answer_callback(callback["id"], "Join the channel first.", True)
+                return
             bot_name = bot_username()
             send_message(chat_id, user_home_text(conn, user, bot_name))
+        elif data == "verify_join":
+            if not is_channel_member(tg_user["id"]):
+                answer_callback(callback["id"], "You have not joined the channel yet.", True)
+                send_join_required(chat_id)
+                return
 
-    telegram("answerCallbackQuery", {"callback_query_id": callback["id"]})
+            conn.execute(
+                "UPDATE users SET channel_verified_at = ? WHERE telegram_id = ?",
+                (utc_now(), tg_user["id"]),
+            )
+            credited = credit_referral_if_ready(conn, user)
+            bot_name = bot_username()
+            if credited:
+                send_message(chat_id, "Channel verified. Your referrer has received one successful referral.")
+            else:
+                send_message(chat_id, "Channel verified.")
+            send_message(chat_id, user_home_text(conn, user, bot_name), menu_keyboard(f"https://t.me/{bot_name}?start={user['referral_code']}") if bot_name else None)
+
+    answer_callback(callback["id"])
 
 
 @app.get("/")

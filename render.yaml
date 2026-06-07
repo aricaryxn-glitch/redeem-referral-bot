@@ -16,5 +16,9 @@ services:
         value: "10"
       - key: REWARD_AMOUNT
         value: "100"
+      - key: FORCE_CHANNEL
+        value: "@MorrisXhub"
+      - key: FORCE_CHANNEL_URL
+        value: "https://t.me/MorrisXhub"
       - key: DB_PATH
         value: "/opt/render/project/src/bot.db"
