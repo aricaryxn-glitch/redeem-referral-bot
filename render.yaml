@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: redeem-referral-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: PUBLIC_URL
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: REFERRALS_REQUIRED
+        value: "10"
+      - key: REWARD_AMOUNT
+        value: "100"
+      - key: DB_PATH
+        value: "/opt/render/project/src/bot.db"
